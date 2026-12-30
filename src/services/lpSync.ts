@@ -3,10 +3,23 @@ import { supabase } from '../lib/supabase'
 import { createMeasureSheet } from '../lib/googleSheets'
 import { createOpenPhoneContact } from '../lib/openPhone'
 
-const ACTIVE_STATUSES = ['N','SN','PU','SS','MR','D','B','1','2','3','NS','SV','S','5','T','C','P','E','X','G','J','U','L','SI','CM']
-const CLOSED_STATUSES = ['C','P','E','X','G','J','L']
-const ALL_STATUSES = [...ACTIVE_STATUSES, ...CLOSED_STATUSES]
+// Must match LP: Setup > Job > Job Status. A code missing here means jobs in
+// that status silently stop updating.
+const OPEN_STATUSES = ['N','SN','PU','SS','MR','D','B','1','2','3','NS','SV','S','5','IS','T','WD','L','SI','CM','*']
+const CLOSED_STATUSES = ['C','P','E','X','J']
+const ALL_STATUSES = [...OPEN_STATUSES, ...CLOSED_STATUSES]
 const MEASURE_SHEET_STATUSES = ['SN', 'PU', 'SS']
+
+function toMoney(value: any): number {
+  return parseFloat(String(value ?? '').replace(/[^0-9.-]/g, '')) || 0
+}
+
+// LP's job feed has no balance field, so work it out from the payments it sends.
+function calcBalance(raw: any): number {
+  const payments = Array.isArray(raw.payments) ? raw.payments : []
+  const paid = payments.reduce((sum: number, p: any) => sum + toMoney(p.pmtamount), 0)
+  return Math.round((toMoney(raw.grossamount) - paid) * 100) / 100
+}
 
 function mapJob(raw: any) {
   return {
@@ -20,7 +33,7 @@ function mapJob(raw: any) {
     lp_status: raw.jbs_id || '',
     lp_status_label: raw.jobstatus || '',
     gross_amount: parseFloat(raw.grossamount) || 0,
-    balance_due: parseFloat(raw.balancedue) || 0,
+    balance_due: calcBalance(raw),
     salesperson: raw.salesrepname || '',
     installer_1: raw.installer1 || '',
     installer_2: raw.installer2 || '',
@@ -32,7 +45,23 @@ function mapJob(raw: any) {
   }
 }
 
+// Open jobs LP did not return in this sync: usually a new or renamed LP status code.
+async function findStaleOpenJobs(syncStartedAt: string) {
+  const { data, error } = await supabase
+    .from('jobs')
+    .select('lp_job_id, customer_last, lp_status')
+    .in('lp_status', OPEN_STATUSES)
+    .lt('last_synced_at', syncStartedAt)
+    .not('lp_job_id', 'is', null)
+  if (error) {
+    console.error('[Sync] Stale job check failed:', error)
+    return []
+  }
+  return data || []
+}
+
 export async function syncActiveJobs() {
+  const syncStartedAt = new Date().toISOString()
   let totalSynced = 0
   let totalErrors = 0
   let sheetsCreated = 0
@@ -58,7 +87,10 @@ export async function syncActiveJobs() {
         const jobArray = Array.isArray(jobs) ? jobs : [jobs]
         if (jobArray.length === 0) { hasMore = false; break }
 
-        const mapped = jobArray.map(mapJob).filter(j => !isNaN(j.lp_job_id) && j.lp_job_id > 0)
+        const mapped = jobArray.map(mapJob).filter(j => !isNaN(j.lp_job_id) && j.lp_job_id > 0 && j.lp_status === status)
+        if (mapped.length < jobArray.length) {
+          console.warn(`[Sync] WARNING: status ${status} returned ${jobArray.length - mapped.length} rows with another status or no job ID, skipped`)
+        }
         if (mapped.length === 0) { hasMore = false; break }
 
         console.log(`[Sync] Status ${status} page ${page}: ${mapped.length} jobs`)
@@ -129,5 +161,11 @@ export async function syncActiveJobs() {
     }
   }
 
-  return { totalSynced, totalErrors, sheetsCreated }
+  const stale = await findStaleOpenJobs(syncStartedAt)
+  if (stale.length > 0) {
+    const names = stale.map((j: any) => `${j.customer_last} #${j.lp_job_id} (${j.lp_status})`).join(', ')
+    console.warn(`[Sync] WARNING: ${stale.length} open jobs not returned by LP. Check LP job status codes: ${names}`)
+  }
+
+  return { totalSynced, totalErrors, sheetsCreated, staleOpenJobs: stale.length }
 }

@@ -26,7 +26,7 @@ app.use('/api/calendar', calendarRouter)
 app.use('/api/costs', costsRouter)
 app.use('/api/reports', reportsRouter)
 
-// Sync Mon-Fri every 4 hours between 7am-7pm (Eastern)
+// Sync Mon-Fri every 2 hours between 7am-7pm (Eastern)
 cron.schedule('0 7,9,11,13,15,17,19 * * 1-5', async () => {
   console.log('[Cron] Running scheduled LP sync');
   try {
@@ -36,7 +36,7 @@ cron.schedule('0 7,9,11,13,15,17,19 * * 1-5', async () => {
   } catch (err) {
     console.error('[Cron] Sync failed:', err);
   }
-});
+}, { timezone: 'America/New_York' });
 
 app.listen(env.port, () => {
   console.log(`[Server] Running on port ${env.port}`);
